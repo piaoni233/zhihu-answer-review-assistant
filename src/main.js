@@ -26,7 +26,7 @@ import {
   importBackupIntoStore,
   makeBackupFilename,
 } from './storage/backup.js';
-import { getProviderById } from './ai/providers.js';
+import { getEffectiveProviderModel, getProviderById } from './ai/providers.js';
 import {
   generateSampleAiWithFallback,
   requestLiveAiDiagnosis,
@@ -141,10 +141,7 @@ export async function bootstrapApp(root, deps = {}) {
   async function handleTestConnectivity(providerId, overrideKey = '', overrideModel = '') {
     const provider = getProviderById(providerId, state.settings.customProviders);
     const apiKey = (overrideKey || '').trim() || loadProviderApiKey(provider.id);
-    const model =
-      (overrideModel || '').trim() ||
-      (provider.id === state.settings.aiProviderId ? state.settings.aiModel : provider.defaultModel) ||
-      provider.defaultModel;
+    const model = (overrideModel || '').trim() || getEffectiveProviderModel(provider, state.settings);
 
     const result = await testProviderConnectivity({
       provider,
@@ -436,15 +433,21 @@ export async function bootstrapApp(root, deps = {}) {
             const nextCustom = (state.settings.customProviders || []).filter((p) => p.id !== providerId);
             const nextConn = { ...(state.settings.connectivityResults || {}) };
             delete nextConn[providerId];
+            const nextProviderModels = { ...(state.settings.providerModels || {}) };
+            delete nextProviderModels[providerId];
             clearProviderApiKey(providerId);
             /** @type {Partial<import('./types.js').Settings>} */
             const patch = {
               customProviders: nextCustom,
               connectivityResults: nextConn,
+              providerModels: nextProviderModels,
             };
             if (state.settings.aiProviderId === providerId) {
-              patch.aiProviderId = 'deepseek';
-              patch.aiModel = 'deepseek-chat';
+              const fallbackProvider = getProviderById('deepseek', nextCustom);
+              patch.aiProviderId = fallbackProvider.id;
+              patch.aiModel = getEffectiveProviderModel(fallbackProvider, {
+                providerModels: nextProviderModels,
+              });
             }
             state.settings = saveSettings(patch);
             render();

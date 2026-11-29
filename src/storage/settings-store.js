@@ -26,6 +26,7 @@ export const DEFAULT_SETTINGS = {
   rememberApiKey: true,
   customProviders: [],
   connectivityResults: {},
+  providerModels: {},
 };
 
 const VALID_AGE_THRESHOLDS = new Set([3, 7, 14, 30]);
@@ -39,6 +40,7 @@ function cloneDefaultSettings() {
     ...DEFAULT_SETTINGS,
     customProviders: [],
     connectivityResults: {},
+    providerModels: {},
   };
 }
 
@@ -114,6 +116,25 @@ function sanitizeConnectivityResults(rawMap) {
 }
 
 /**
+ * 清洗并校验持久化中的按服务商自定义模型映射。
+ * @param {any} rawMap
+ * @returns {Record<string, string>}
+ */
+function sanitizeProviderModels(rawMap) {
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return {};
+  /** @type {Record<string, string>} */
+  const out = {};
+  for (const [pid, model] of Object.entries(rawMap)) {
+    if (typeof pid !== 'string' || !pid.trim() || typeof model !== 'string') continue;
+    const trimmed = model.trim();
+    if (trimmed && trimmed.length <= 100) {
+      out[pid.trim()] = trimmed;
+    }
+  }
+  return out;
+}
+
+/**
  * 加载用户设置（缺失或损坏时回退默认值）。
  * @param {Storage|null} [storage]
  * @returns {import('../types.js').Settings}
@@ -154,6 +175,7 @@ export function loadSettings(storage = getWebStorage('localStorage')) {
           : DEFAULT_SETTINGS.rememberApiKey,
       customProviders: sanitizeCustomProviders(parsed.customProviders),
       connectivityResults: sanitizeConnectivityResults(parsed.connectivityResults),
+      providerModels: sanitizeProviderModels(parsed.providerModels),
     };
   } catch {
     return cloneDefaultSettings();
@@ -179,6 +201,10 @@ export function saveSettings(partial, storage = getWebStorage('localStorage')) {
       partial.connectivityResults !== undefined
         ? sanitizeConnectivityResults(partial.connectivityResults)
         : current.connectivityResults || {},
+    providerModels:
+      partial.providerModels !== undefined
+        ? sanitizeProviderModels(partial.providerModels)
+        : current.providerModels || {},
   };
   if (storage) {
     try {

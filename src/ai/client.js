@@ -284,7 +284,7 @@ export async function requestLiveAiDiagnosis(params) {
         providerName: provider.name,
         model,
         generatedAtUtcMs: Date.now(),
-        disclaimer: `【实时 AI 诊断：由 ${provider.name}（${model}）生成；已对文内引用数字做确定性核验】`,
+        disclaimer: `【实时 AI 诊断：由 ${provider.name}（${model}）生成；已对文内引用数字与信源出处做确定性核验】`,
         overallInsight: structured.overallInsight,
         commentReinterpretation: structured.commentReinterpretation,
         rewriteSuggestions: structured.rewriteSuggestions,

@@ -452,4 +452,203 @@ describe('UI core flows (JSDOM integration)', () => {
       expect((document.body.textContent || '').includes(w)).toBe(false);
     }
   });
+
+  it('refreshes effective saved model in settings provider rows, renders unverified sources, and distinguishes cancel copy between sample and live AI', async () => {
+    const root = document.getElementById('app');
+    const fakeIdb = new IDBFactory();
+
+    /** @type {Array<(res: any) => void>} */
+    const pendingResolvers = [];
+    let fetchCount = 0;
+    const controlledFetch = vi.fn((_url, init) => {
+      fetchCount += 1;
+      const callIdx = fetchCount;
+      return new Promise((resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('aborted', 'AbortError'));
+        });
+        pendingResolvers.push(() => {
+          const content =
+            callIdx === 2
+              ? JSON.stringify({
+                  overallInsight: '本批总阅读 54400，加权互动率 4.00%。',
+                  commentReinterpretation: ['读者关注信源核验。'],
+                  rewriteSuggestions: [
+                    {
+                      targetTitle: '2026 年普通人还有必要花精力考软考高项吗？',
+                      diagnosis: '阅读 32000，互动率 2.00%。',
+                      concreteEdit:
+                        '以下数据参考自[XX省人社厅2025-2026年度通过率公示]及内部统计，投入产出比约X%。',
+                    },
+                  ],
+                })
+              : JSON.stringify({
+                  overallInsight: '本批总阅读 54401，加权互动率 4.00%。',
+                  commentReinterpretation: ['建议补全真实出处。'],
+                  rewriteSuggestions: [],
+                });
+          resolve(
+            /** @type {any} */ ({
+              ok: true,
+              json: async () => ({ choices: [{ message: { content } }] }),
+            }),
+          );
+        });
+      });
+    });
+
+    const app = await bootstrapApp(root, {
+      storageOptions: { indexedDBImpl: fakeIdb, dbName: 'ui_test_db_batch_20261130' },
+      fetchImpl: controlledFetch,
+    });
+
+    // 1. Settings: add custom provider with initial model deepseek-v4.1-flash, then update & save to workbuddy/glm-5.3-flash
+    app.navigate('settings');
+    /** @type {HTMLInputElement} */ (document.getElementById('custom-provider-name')).value = 'sjlz';
+    /** @type {HTMLInputElement} */ (document.getElementById('custom-provider-url')).value =
+      'https://sjlz.example.com/v1';
+    /** @type {HTMLInputElement} */ (document.getElementById('custom-provider-model')).value =
+      'deepseek-v4.1-flash';
+    /** @type {HTMLInputElement} */ (document.getElementById('custom-provider-key')).value =
+      'mock-sjlz-key-123';
+    /** @type {HTMLButtonElement} */ (document.getElementById('add-custom-provider-btn')).click();
+
+    const customId = app.state.settings.aiProviderId;
+    const modelCellBefore = document.querySelector(`[data-provider-model-cell="${customId}"]`);
+    expect(modelCellBefore?.textContent).toContain('deepseek-v4.1-flash');
+
+    const modelInput = /** @type {HTMLInputElement} */ (document.getElementById('setting-ai-model'));
+    modelInput.value = 'workbuddy/glm-5.3-flash';
+    /** @type {HTMLButtonElement} */ (document.getElementById('save-ai-settings-btn')).click();
+
+    const modelCellAfter = document.querySelector(`[data-provider-model-cell="${customId}"]`);
+    expect(modelCellAfter?.textContent).toContain('workbuddy/glm-5.3-flash');
+    expect(modelCellAfter?.textContent).not.toContain('deepseek-v4.1-flash');
+
+    // Built-in provider custom model save also refreshes immediately and persists across provider switches
+    const providerSelect = /** @type {HTMLSelectElement} */ (
+      document.getElementById('setting-ai-provider')
+    );
+    providerSelect.value = 'deepseek';
+    providerSelect.dispatchEvent(new Event('change'));
+    /** @type {HTMLInputElement} */ (document.getElementById('setting-ai-model')).value =
+      'deepseek-reasoner';
+    /** @type {HTMLButtonElement} */ (document.getElementById('save-ai-settings-btn')).click();
+    expect(
+      document.querySelector('[data-provider-model-cell="deepseek"]')?.textContent,
+    ).toContain('deepseek-reasoner');
+
+    // Switch back to custom provider via select -> restores saved GLM model
+    const providerSelect2 = /** @type {HTMLSelectElement} */ (
+      document.getElementById('setting-ai-provider')
+    );
+    providerSelect2.value = customId;
+    providerSelect2.dispatchEvent(new Event('change'));
+    expect(
+      /** @type {HTMLInputElement} */ (document.getElementById('setting-ai-model')).value,
+    ).toBe('workbuddy/glm-5.3-flash');
+    /** @type {HTMLButtonElement} */ (document.getElementById('save-ai-settings-btn')).click();
+    // DeepSeek inactive row still displays its saved model
+    expect(
+      document.querySelector('[data-provider-model-cell="deepseek"]')?.textContent,
+    ).toContain('deepseek-reasoner');
+
+    // 2. Sample report cancel copy: when showing pre-generated sample AI, cancel keeps "示例 AI 诊断" wording
+    app.navigate('workspace');
+    /** @type {HTMLButtonElement} */ (document.getElementById('load-sample-btn')).click();
+    /** @type {HTMLButtonElement} */ (document.getElementById('generate-report-btn')).click();
+    await vi.waitFor(() => {
+      expect(document.getElementById('regenerate-sample-ai-btn')).not.toBeNull();
+    });
+
+    /** @type {HTMLButtonElement} */ (document.getElementById('regenerate-sample-ai-btn')).click();
+    /** @type {HTMLButtonElement} */ (document.querySelector('.modal-footer .btn-primary')).click();
+    await vi.waitFor(() => {
+      expect(document.querySelector('.ai-loading-bar button')).not.toBeNull();
+    });
+    /** @type {HTMLButtonElement} */ (document.querySelector('.ai-loading-bar button')).click();
+    expect(document.getElementById('ai-status-box')?.textContent).toContain(
+      '已取消本次实时生成，当前继续展示示例 AI 诊断。',
+    );
+
+    // 3. Complete one real live AI generation (containing fabricated source + placeholder) -> verify UI alerts & marks
+    /** @type {HTMLButtonElement} */ (document.getElementById('regenerate-sample-ai-btn')).click();
+    /** @type {HTMLButtonElement} */ (document.querySelector('.modal-footer .btn-primary')).click();
+    await vi.waitFor(() => {
+      expect(pendingResolvers.length).toBe(2);
+    });
+    pendingResolvers[1]();
+    await vi.waitFor(() => {
+      expect(document.getElementById('ai-mode-badge')?.textContent).toContain('实时 AI 诊断');
+    });
+    expect(document.getElementById('ai-unverified-sources-alert')?.textContent).toContain(
+      '信源出处',
+    );
+    expect(document.getElementById('ai-unverified-numbers-alert')?.textContent).toContain(
+      '数字或占位符',
+    );
+    expect(document.querySelector('mark.unverified-source')?.textContent).toContain(
+      'XX省人社厅2025-2026年度通过率公示',
+    );
+    expect(document.querySelector('mark.unverified-num')?.textContent).toContain('约X%');
+
+    // 4. Now that current AI is live_byok, cancelling another regeneration must say "上一次实时生成的 AI 诊断"
+    /** @type {HTMLButtonElement} */ (document.getElementById('regenerate-sample-ai-btn')).click();
+    /** @type {HTMLButtonElement} */ (document.querySelector('.modal-footer .btn-primary')).click();
+    await vi.waitFor(() => {
+      expect(document.querySelector('.ai-loading-bar button')).not.toBeNull();
+    });
+    /** @type {HTMLButtonElement} */ (document.querySelector('.ai-loading-bar button')).click();
+    const cancelTextAfterLive = document.getElementById('ai-status-box')?.textContent || '';
+    expect(cancelTextAfterLive).toContain(
+      '已取消本次实时生成，当前继续展示上一次实时生成的 AI 诊断。',
+    );
+    expect(cancelTextAfterLive).not.toContain('示例 AI 诊断');
+
+    // 5. Non-sample BYOK flow: first cancel says "已取消本次 AI 请求。"; after live AI succeeds, cancel says "上一次实时生成的 AI 诊断"
+    app.navigate('workspace');
+    const ta = /** @type {HTMLTextAreaElement} */ (document.getElementById('paste-input'));
+    ta.value = ta.value.replace('阅读：16000', '阅读：16001');
+    ta.dispatchEvent(new Event('input'));
+    /** @type {HTMLButtonElement} */ (document.getElementById('generate-report-btn')).click();
+    await vi.waitFor(() => {
+      expect(document.getElementById('panel-run-live-ai-btn')).not.toBeNull();
+    });
+
+    // First run on non-sample (no existing AI yet) -> cancel
+    /** @type {HTMLButtonElement} */ (document.getElementById('panel-run-live-ai-btn')).click();
+    /** @type {HTMLButtonElement} */ (document.querySelector('.modal-footer .btn-primary')).click();
+    await vi.waitFor(() => {
+      expect(document.querySelector('.ai-loading-bar button')).not.toBeNull();
+    });
+    /** @type {HTMLButtonElement} */ (document.querySelector('.ai-loading-bar button')).click();
+    expect(document.getElementById('ai-status-box')?.textContent).toContain('已取消本次 AI 请求。');
+
+    // Complete one live run on non-sample
+    /** @type {HTMLButtonElement} */ (document.getElementById('panel-run-live-ai-btn')).click();
+    /** @type {HTMLButtonElement} */ (document.querySelector('.modal-footer .btn-primary')).click();
+    await vi.waitFor(() => {
+      expect(pendingResolvers.length).toBe(5);
+    });
+    pendingResolvers[4]();
+    await vi.waitFor(() => {
+      expect(document.getElementById('ai-mode-badge')?.textContent).toContain('实时 AI 诊断');
+    });
+
+    // Re-run and cancel on non-sample -> must say "上一次实时生成的 AI 诊断"
+    /** @type {HTMLButtonElement} */ (document.getElementById('panel-run-live-ai-btn')).click();
+    /** @type {HTMLButtonElement} */ (document.querySelector('.modal-footer .btn-primary')).click();
+    await vi.waitFor(() => {
+      expect(document.querySelector('.ai-loading-bar button')).not.toBeNull();
+    });
+    /** @type {HTMLButtonElement} */ (document.querySelector('.ai-loading-bar button')).click();
+    expect(document.getElementById('ai-status-box')?.textContent).toContain(
+      '已取消本次实时生成，当前继续展示上一次实时生成的 AI 诊断。',
+    );
+
+    // Zero forbidden words anywhere in UI
+    for (const w of FORBIDDEN) {
+      expect((document.body.textContent || '').includes(w)).toBe(false);
+    }
+  });
 });

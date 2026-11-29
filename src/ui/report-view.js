@@ -9,7 +9,7 @@ import {
   downloadTextFile,
   makeMarkdownFilename,
 } from '../storage/backup.js';
-import { getProviderCorsStatusLabel } from '../ai/providers.js';
+import { getEffectiveProviderModel, getProviderCorsStatusLabel } from '../ai/providers.js';
 import { buildConsentMessage } from '../ai/prompt.js';
 import { splitTextWithUnverifiedMarks } from '../ai/verifier.js';
 import { AiClientError } from '../ai/client.js';
@@ -20,18 +20,25 @@ import { AiClientError } from '../ai/client.js';
  */
 
 /**
- * 将含未核验数字标记的文本安全转为 DOM 片段（无 innerHTML，防 XSS）。
+ * 将含未核验数字/占位符与未核验信源出处标记的文本安全转为 DOM 片段（无 innerHTML，防 XSS）。
  * @param {string} text
  * @param {string[]} unverifiedTokens
+ * @param {string[]} [unverifiedSources=[]]
  * @returns {DocumentFragment}
  */
-function renderVerifiedTextNodes(text, unverifiedTokens) {
+function renderVerifiedTextNodes(text, unverifiedTokens, unverifiedSources = []) {
   const frag = document.createDocumentFragment();
-  const segments = splitTextWithUnverifiedMarks(text, unverifiedTokens);
+  const segments = splitTextWithUnverifiedMarks(text, unverifiedTokens, unverifiedSources);
   for (const seg of segments) {
-    if (seg.unverified) {
+    if (seg.unverified && seg.kind === 'source') {
       frag.appendChild(
-        el('mark', { className: 'unverified-num', title: '该数字未在确定性计算结果中核验到' }, [
+        el('mark', { className: 'unverified-source', title: '该信源出处未在输入内容中核验到' }, [
+          `${seg.text}[未核验信源]`,
+        ]),
+      );
+    } else if (seg.unverified) {
+      frag.appendChild(
+        el('mark', { className: 'unverified-num', title: '该数字或占位符未在确定性计算结果中核验到' }, [
           `${seg.text}[未核验]`,
         ]),
       );
@@ -92,9 +99,10 @@ export function renderReportView(props) {
 
   const root = el('div', { className: 'report-view' });
   const provider = activeProvider;
-  const activeModel = props.settings.aiModel || provider.defaultModel;
+  const activeModel = getEffectiveProviderModel(provider, props.settings);
   const lastConn = props.settings.connectivityResults?.[provider.id] || null;
   const corsLabel = getProviderCorsStatusLabel(provider, lastConn);
+  const isCurrentLiveAi = report.aiSection?.mode === 'live_byok';
 
   // 状态徽标栏
   const hasImmature = report.overviewRows.some((r) => r.isImmature);
@@ -157,7 +165,11 @@ export function renderReportView(props) {
             onClick: () => {
               controller.abort();
               aiStatusBox.replaceChildren(
-                el('div', { className: 'alert-box alert-info' }, ['已取消本次实时生成，当前继续展示示例 AI 诊断。']),
+                el('div', { className: 'alert-box alert-info' }, [
+                  isCurrentLiveAi
+                    ? '已取消本次实时生成，当前继续展示上一次实时生成的 AI 诊断。'
+                    : '已取消本次实时生成，当前继续展示示例 AI 诊断。',
+                ]),
               );
             },
           },
@@ -180,7 +192,13 @@ export function renderReportView(props) {
       if (controller.signal.aborted || (err && typeof err === 'object' && /** @type {any} */ (err).name === 'AbortError')) {
         return;
       }
-      showToast('实时生成异常，已保留预先生成的示例 AI 诊断', 'warning', 4000);
+      showToast(
+        isCurrentLiveAi
+          ? '实时生成异常，已保留上一次实时生成的 AI 诊断'
+          : '实时生成异常，已保留预先生成的示例 AI 诊断',
+        'warning',
+        4000,
+      );
     } finally {
       if (activeAiAbort === controller) {
         activeAiAbort = null;
@@ -246,7 +264,11 @@ export function renderReportView(props) {
                 onClick: () => {
                   controller.abort();
                   aiStatusBox.replaceChildren(
-                    el('div', { className: 'alert-box alert-info' }, ['已取消本次 AI 请求。']),
+                    el('div', { className: 'alert-box alert-info' }, [
+                      isCurrentLiveAi
+                        ? '已取消本次实时生成，当前继续展示上一次实时生成的 AI 诊断。'
+                        : '已取消本次 AI 请求。',
+                    ]),
                   );
                 },
               },
@@ -893,6 +915,7 @@ export function renderReportView(props) {
   if (report.aiSection) {
     const ai = report.aiSection;
     const unverified = ai.verification?.unverifiedTokens || [];
+    const unverifiedSources = ai.verification?.unverifiedSources || [];
 
     if (ai.fallbackNotice) {
       aiSection.appendChild(
@@ -926,15 +949,23 @@ export function renderReportView(props) {
 
     if (ai.verification?.hasUnverified) {
       aiSection.appendChild(
-        el('div', { className: 'alert-box alert-error' }, [
-          `⚠️ 检测到 AI 输出包含 ${ai.verification.unverifiedCount} 处未在计算结果中核验到的数字，已在正文高亮标出，请以确定性总览表为准。`,
+        el('div', { className: 'alert-box alert-error', id: 'ai-unverified-numbers-alert' }, [
+          `⚠️ 检测到 AI 输出包含 ${ai.verification.unverifiedCount} 处未在计算结果中核验到的数字或占位符，已在正文高亮标出，请以确定性总览表为准。`,
+        ]),
+      );
+    }
+
+    if (ai.verification?.hasUnverifiedSources && unverifiedSources.length > 0) {
+      aiSection.appendChild(
+        el('div', { className: 'alert-box alert-error', id: 'ai-unverified-sources-alert' }, [
+          `⚠️ 检测到 AI 输出包含 ${ai.verification.unverifiedSourceCount ?? unverifiedSources.length} 处未在输入中核验到的信源出处，已在正文高亮标出，请核实或自行补充真实出处。`,
         ]),
       );
     }
 
     const overallP = el('p', { className: 'ai-overall' });
     overallP.appendChild(el('strong', {}, ['整体语义判断：']));
-    overallP.appendChild(renderVerifiedTextNodes(ai.overallInsight, unverified));
+    overallP.appendChild(renderVerifiedTextNodes(ai.overallInsight, unverified, unverifiedSources));
     aiSection.appendChild(overallP);
 
     if (ai.commentReinterpretation.length > 0) {
@@ -942,7 +973,7 @@ export function renderReportView(props) {
       const ul = el('ul', { className: 'plain-list' });
       for (const line of ai.commentReinterpretation) {
         const li = el('li');
-        li.appendChild(renderVerifiedTextNodes(line, unverified));
+        li.appendChild(renderVerifiedTextNodes(line, unverified, unverifiedSources));
         ul.appendChild(li);
       }
       aiSection.appendChild(ul);
@@ -953,11 +984,11 @@ export function renderReportView(props) {
       for (const sug of ai.rewriteSuggestions) {
         const diagP = el('p');
         diagP.appendChild(el('strong', {}, ['诊断要点：']));
-        diagP.appendChild(renderVerifiedTextNodes(sug.diagnosis, unverified));
+        diagP.appendChild(renderVerifiedTextNodes(sug.diagnosis, unverified, unverifiedSources));
 
         const editP = el('p', { className: 'ai-edit-box' });
         editP.appendChild(el('strong', {}, ['改写参考：']));
-        editP.appendChild(renderVerifiedTextNodes(sug.concreteEdit, unverified));
+        editP.appendChild(renderVerifiedTextNodes(sug.concreteEdit, unverified, unverifiedSources));
 
         aiSection.appendChild(
           el('article', { className: 'ai-rewrite-card' }, [

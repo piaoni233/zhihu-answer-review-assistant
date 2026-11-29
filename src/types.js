@@ -247,6 +247,10 @@
  * @property {boolean} hasUnverified
  * @property {number} unverifiedCount
  * @property {string[]} unverifiedTokens
+ * @property {boolean} [hasUnverifiedSources]
+ * @property {number} [unverifiedSourceCount]
+ * @property {string[]} [unverifiedSources]
+ * @property {boolean} [missingTotals]
  */
 
 /**
@@ -299,6 +303,7 @@
  * @property {boolean} rememberApiKey
  * @property {CustomAiProvider[]} [customProviders]
  * @property {Record<string, ProviderConnectivityResult>} [connectivityResults]
+ * @property {Record<string, string>} [providerModels]
  */
 
 /**
