@@ -61,6 +61,7 @@ function priorityClass(priority) {
  *   canRunLiveAi: boolean,
  *   onGoWorkspace: () => void,
  *   onGoSettings: () => void,
+ *   onRegisterAiAbort?: (controller: AbortController | null) => void,
  *   onTestConnectivity: () => Promise<import('../types.js').ProviderConnectivityResult>,
  *   onRunLiveAi: (signal: AbortSignal, tempKey?: string) => Promise<void>,
  *   onRegenerateSampleAi: (signal: AbortSignal, tempKey?: string) => Promise<{
@@ -141,7 +142,10 @@ export function renderReportView(props) {
 
   // R1：内置示例报告“重新生成 AI 诊断”（支持无 Key / 超时 / 6 类错误自动回退至预生成示例并明示原因）
   const executeSampleRegenerate = async (tempKey = '') => {
-    activeAiAbort = new AbortController();
+    activeAiAbort?.abort();
+    const controller = new AbortController();
+    activeAiAbort = controller;
+    props.onRegisterAiAbort?.(controller);
     aiStatusBox.replaceChildren(
       el('div', { className: 'ai-loading-bar' }, [
         el('span', {}, [`正在尝试由 ${provider.name} 实时重新生成示例 AI 诊断（最长 30 秒，失败将自动回退预生成示例）…`]),
@@ -151,7 +155,7 @@ export function renderReportView(props) {
             type: 'button',
             className: 'btn btn-ghost btn-sm',
             onClick: () => {
-              activeAiAbort?.abort();
+              controller.abort();
               aiStatusBox.replaceChildren(
                 el('div', { className: 'alert-box alert-info' }, ['已取消本次实时生成，当前继续展示示例 AI 诊断。']),
               );
@@ -163,19 +167,25 @@ export function renderReportView(props) {
     );
 
     try {
-      const outcome = await props.onRegenerateSampleAi(activeAiAbort.signal, tempKey);
+      const outcome = await props.onRegenerateSampleAi(controller.signal, tempKey);
+      if (controller.signal.aborted) {
+        return;
+      }
       if (outcome.usedFallback) {
         showToast(`已回退预生成示例（${outcome.fallbackReasonText || '调用失败'}）`, 'warning', 4500);
       } else {
         showToast(`实时 AI 诊断已由 ${provider.name} 重新生成并完成数字核验`, 'success');
       }
     } catch (err) {
-      if (err && typeof err === 'object' && /** @type {any} */ (err).name === 'AbortError') {
+      if (controller.signal.aborted || (err && typeof err === 'object' && /** @type {any} */ (err).name === 'AbortError')) {
         return;
       }
       showToast('实时生成异常，已保留预先生成的示例 AI 诊断', 'warning', 4000);
     } finally {
-      activeAiAbort = null;
+      if (activeAiAbort === controller) {
+        activeAiAbort = null;
+        props.onRegisterAiAbort?.(null);
+      }
     }
   };
 
@@ -221,17 +231,20 @@ export function renderReportView(props) {
       confirmText: '确认并分析',
       cancelText: '取消',
       onConfirm: async () => {
-        activeAiAbort = new AbortController();
+        activeAiAbort?.abort();
+        const controller = new AbortController();
+        activeAiAbort = controller;
+        props.onRegisterAiAbort?.(controller);
         aiStatusBox.replaceChildren(
           el('div', { className: 'ai-loading-bar' }, [
-            el('span', {}, [`正在由 ${provider.name} 分析评论与正文结构（最长 30 秒）…`]),
+            el('span', {}, [`正在由 ${provider.name} 分析评论与正文结构（最长 30 秒，超时将自动中止）…`]),
             el(
               'button',
               {
                 type: 'button',
                 className: 'btn btn-ghost btn-sm',
                 onClick: () => {
-                  activeAiAbort?.abort();
+                  controller.abort();
                   aiStatusBox.replaceChildren(
                     el('div', { className: 'alert-box alert-info' }, ['已取消本次 AI 请求。']),
                   );
@@ -243,16 +256,20 @@ export function renderReportView(props) {
         );
 
         try {
-          await props.onRunLiveAi(activeAiAbort.signal, tempKey);
+          await props.onRunLiveAi(controller.signal, tempKey);
+          if (controller.signal.aborted) {
+            return;
+          }
           showToast('实时 AI 深度诊断已完成并完成数字核验', 'success');
         } catch (err) {
-          if (err && typeof err === 'object' && /** @type {any} */ (err).name === 'AbortError') {
+          if (controller.signal.aborted || (err && typeof err === 'object' && /** @type {any} */ (err).name === 'AbortError')) {
             return;
           }
           const msg =
             err instanceof AiClientError
               ? err.message
               : '请求大模型失败，请检查网络或配置后重试；此错误不影响上方确定性报告。';
+          showToast(msg, 'warning', 4500);
           aiStatusBox.replaceChildren(
             el('div', { className: 'alert-box alert-error', role: 'alert' }, [
               el('div', { className: 'alert-title' }, ['AI 深度诊断未能完成']),
@@ -269,7 +286,10 @@ export function renderReportView(props) {
             ]),
           );
         } finally {
-          activeAiAbort = null;
+          if (activeAiAbort === controller) {
+            activeAiAbort = null;
+            props.onRegisterAiAbort?.(null);
+          }
         }
       },
     });
@@ -864,7 +884,7 @@ export function renderReportView(props) {
                 : `实时 AI 诊断 · ${report.aiSection.providerName}`,
             ],
           )
-        : el('span', { id: 'ai-mode-badge', className: 'badge badge-neutral' }, ['未启用（可选）']),
+        : el('span', { id: 'ai-mode-badge', className: 'badge badge-amber' }, ['待生成实时诊断']),
     ]),
     aiControlsBar,
     aiStatusBox,
@@ -950,8 +970,36 @@ export function renderReportView(props) {
     }
   } else {
     aiSection.appendChild(
-      el('p', { className: 'muted-text' }, [
-        '当前报告完全由本地确定性规则引擎生成。如需 AI 进一步解读评论语义并生成“编辑原回答”改写示例，可点击上方“运行实时 AI 深度诊断（BYOK）”按钮（使用您自备的大模型 Key，浏览器直连）。',
+      el('div', { className: 'alert-box alert-info', id: 'ai-empty-guide' }, [
+        el('div', { className: 'alert-title' }, ['当前数据暂无适用的预置 AI 诊断']),
+        el('p', {}, [
+          props.hasApiKey
+            ? '预置示例诊断仅匹配未修改的内置示例数据。当前报告为自定义或已修改数据，已检测到您配置了当前服务商的 API Key，可点击下方按钮基于当前数据生成实时 AI 深度诊断（最长 30 秒，超时自动中止，不影响上方确定性报告）。'
+            : '预置示例诊断仅匹配未修改的内置示例数据。当前报告为自定义或已修改数据，如需进一步解读评论语义并获取原回答改写建议，可点击下方按钮填入临时 Key 或前往“设置与备份”配置自有大模型 Key 后重新生成。',
+        ]),
+        el('div', { className: 'action-btn-group' }, [
+          el(
+            'button',
+            {
+              type: 'button',
+              id: 'guide-run-live-ai-btn',
+              className: 'btn btn-primary btn-sm',
+              onClick: handleRunLiveAiClick,
+            },
+            [props.hasApiKey ? '立即生成实时 AI 诊断' : '生成实时 AI 诊断'],
+          ),
+          !props.hasApiKey
+            ? el(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn btn-secondary btn-sm',
+                  onClick: props.onGoSettings,
+                },
+                ['前往配置服务商 / Key'],
+              )
+            : null,
+        ]),
       ]),
     );
   }

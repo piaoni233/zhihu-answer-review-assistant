@@ -10,6 +10,10 @@ import {
   saveApiKey,
   clearApiKey,
   maskApiKey,
+  loadWorkspaceDraft,
+  saveWorkspaceDraft,
+  clearWorkspaceDraft,
+  WORKSPACE_DRAFT_STORAGE_KEY,
 } from '../../src/storage/settings-store.js';
 import {
   createBackupPayload,
@@ -226,5 +230,19 @@ describe('storage/* (IndexedDB, MemoryStore fallback, review-store, settings, ba
     expect(local.getItem('zhihu_review_ai_key_persisted')).toBe('demo-key-987654');
     clearApiKey({ session, local });
     expect(loadApiKey({ session, local })).toBe('');
+
+    // Default rememberApiKey is true, and workspace draft persists & recovers from corruption
+    expect(DEFAULT_SETTINGS.rememberApiKey).toBe(true);
+    expect(loadWorkspaceDraft(local)).toBeNull();
+    saveWorkspaceDraft({ rawText: '标题：草稿测试', asOfUtcMs: 1764093600000, isSample: false }, local);
+    expect(loadWorkspaceDraft(local)).toEqual({
+      rawText: '标题：草稿测试',
+      asOfUtcMs: 1764093600000,
+      isSample: false,
+    });
+    local.setItem(WORKSPACE_DRAFT_STORAGE_KEY, '{corrupt');
+    expect(loadWorkspaceDraft(local)).toBeNull();
+    clearWorkspaceDraft(local);
+    expect(local.getItem(WORKSPACE_DRAFT_STORAGE_KEY)).toBeNull();
   });
 });

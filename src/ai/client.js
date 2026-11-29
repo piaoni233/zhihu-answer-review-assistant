@@ -120,6 +120,95 @@ export function parseAiJsonResponse(rawContent) {
 }
 
 /**
+ * 构造标准 AbortError（兼容不同运行时）。
+ * @param {string} [message='已取消请求']
+ * @returns {Error}
+ */
+function createAbortError(message = '已取消请求') {
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException(message, 'AbortError');
+  }
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+/**
+ * 统一的可取消超时控制器：
+ * - 同时驱动 AbortController.abort() 与 Promise.race 硬超时守卫；
+ * - 无论挂起发生在建连、响应头还是读取响应体（resp.json()/resp.text()），
+ *   到达 timeoutMs 均必中止并抛出 AiClientError('TIMEOUT')；
+ * - 外部取消信号触发后立即中止并抛出 AbortError，绝不误判为其他错误或迟到回写。
+ *
+ * @template T
+ * @param {number} timeoutMs
+ * @param {AbortSignal|undefined} externalSignal
+ * @param {(signal: AbortSignal) => Promise<T>} workFn
+ * @returns {Promise<T>}
+ */
+async function runWithCancellableTimeout(timeoutMs, externalSignal, workFn) {
+  if (externalSignal?.aborted) {
+    throw createAbortError();
+  }
+
+  const controller = new AbortController();
+  let timedOut = false;
+  let abortedByUser = false;
+  /** @type {ReturnType<typeof setTimeout>|null} */
+  let timer = null;
+  /** @type {(() => void)|null} */
+  let onExternalAbort = null;
+
+  /** @type {Promise<never>} */
+  const guardPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      reject(new AiClientError('TIMEOUT', 'timeout'));
+    }, timeoutMs);
+
+    if (externalSignal) {
+      onExternalAbort = () => {
+        abortedByUser = true;
+        controller.abort();
+        reject(createAbortError());
+      };
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  });
+
+  const workPromise = Promise.resolve().then(() => workFn(controller.signal));
+  // 防止 guardPromise 先行 reject 后，迟到 reject 的 workPromise 产生未捕获异常
+  workPromise.catch(() => {});
+
+  try {
+    const result = await Promise.race([workPromise, guardPromise]);
+    if (abortedByUser || externalSignal?.aborted) {
+      throw createAbortError();
+    }
+    if (timedOut) {
+      throw new AiClientError('TIMEOUT', 'timeout');
+    }
+    return result;
+  } catch (err) {
+    if (abortedByUser || externalSignal?.aborted) {
+      throw createAbortError();
+    }
+    if (timedOut) {
+      throw new AiClientError('TIMEOUT', 'timeout');
+    }
+    throw err;
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
+/**
  * 发起 BYOK 浏览器直连实时 AI 诊断，并执行确定性数字核验。
  * 同时支持内置服务商与自定义 HTTPS 服务商。
  * @param {{
@@ -149,90 +238,68 @@ export async function requestLiveAiDiagnosis(params) {
 
   const payload = buildSanitizedAiPayload(params.metrics, params.diagnosis);
   const messages = buildAiMessages(payload);
-
-  const controller = new AbortController();
   const timeoutMs = params.timeoutMs ?? AI_TIMEOUT_MS;
-  let timedOut = false;
-
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
-
-  const onExternalAbort = () => controller.abort();
-  if (params.signal) {
-    if (params.signal.aborted) {
-      clearTimeout(timer);
-      throw new DOMException('已取消 AI 请求', 'AbortError');
-    }
-    params.signal.addEventListener('abort', onExternalAbort, { once: true });
-  }
 
   try {
-    const resp = await fetchFn(`${provider.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        temperature: 0.3,
-        messages,
-      }),
-      signal: controller.signal,
-    });
+    return await runWithCancellableTimeout(timeoutMs, params.signal, async (signal) => {
+      const resp = await fetchFn(`${provider.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.3,
+          messages,
+        }),
+        signal,
+      });
 
-    if (!resp.ok) {
-      let errText = '';
-      try {
-        errText = await resp.text();
-      } catch {
-        // ignore
+      if (!resp.ok) {
+        let errText = '';
+        try {
+          errText = await resp.text();
+        } catch (readErr) {
+          if (signal.aborted) throw readErr;
+        }
+        throw classifyHttpError(resp.status, errText);
       }
-      throw classifyHttpError(resp.status, errText);
-    }
 
-    let bodyJson;
-    try {
-      bodyJson = await resp.json();
-    } catch {
-      throw new AiClientError('PARSE_ERROR', '响应体非 JSON');
-    }
+      let bodyJson;
+      try {
+        bodyJson = await resp.json();
+      } catch (readErr) {
+        if (signal.aborted) throw readErr;
+        throw new AiClientError('PARSE_ERROR', '响应体非 JSON');
+      }
 
-    const content = bodyJson?.choices?.[0]?.message?.content;
-    const structured = parseAiJsonResponse(content);
-    const verification = verifyAiOutputNumbers(structured, payload);
+      const content = bodyJson?.choices?.[0]?.message?.content;
+      const structured = parseAiJsonResponse(content);
+      const verification = verifyAiOutputNumbers(structured, payload);
 
-    return {
-      mode: 'live_byok',
-      providerId: provider.id,
-      providerName: provider.name,
-      model,
-      generatedAtUtcMs: Date.now(),
-      disclaimer: `【实时 AI 诊断：由 ${provider.name}（${model}）生成；已对文内引用数字做确定性核验】`,
-      overallInsight: structured.overallInsight,
-      commentReinterpretation: structured.commentReinterpretation,
-      rewriteSuggestions: structured.rewriteSuggestions,
-      verification,
-      fallbackNotice: null,
-    };
+      return {
+        mode: 'live_byok',
+        providerId: provider.id,
+        providerName: provider.name,
+        model,
+        generatedAtUtcMs: Date.now(),
+        disclaimer: `【实时 AI 诊断：由 ${provider.name}（${model}）生成；已对文内引用数字做确定性核验】`,
+        overallInsight: structured.overallInsight,
+        commentReinterpretation: structured.commentReinterpretation,
+        rewriteSuggestions: structured.rewriteSuggestions,
+        verification,
+        fallbackNotice: null,
+      };
+    });
   } catch (err) {
     if (err instanceof AiClientError) {
       throw err;
     }
     if (err && typeof err === 'object' && /** @type {any} */ (err).name === 'AbortError') {
-      if (timedOut) {
-        throw new AiClientError('TIMEOUT', 'timeout');
-      }
       throw err;
     }
     throw new AiClientError('CORS_OR_NETWORK', err instanceof Error ? err.message : String(err));
-  } finally {
-    clearTimeout(timer);
-    if (params.signal) {
-      params.signal.removeEventListener('abort', onExternalAbort);
-    }
   }
 }
 
@@ -368,23 +435,7 @@ export async function testProviderConnectivity(params) {
     };
   }
 
-  const controller = new AbortController();
   const timeoutMs = params.timeoutMs ?? CONNECTIVITY_TIMEOUT_MS;
-  let timedOut = false;
-
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
-
-  const onExternalAbort = () => controller.abort();
-  if (params.signal) {
-    if (params.signal.aborted) {
-      clearTimeout(timer);
-      throw new DOMException('已取消连通性测试', 'AbortError');
-    }
-    params.signal.addEventListener('abort', onExternalAbort, { once: true });
-  }
 
   /** @param {'models'|'chat_fallback'} method @param {AiClientError} aiErr */
   const makeFail = (method, aiErr) => ({
@@ -400,118 +451,114 @@ export async function testProviderConnectivity(params) {
   let currentMethod = 'models';
 
   try {
-    // 1. 优先尝试 GET {baseUrl}/models
-    const modelsResp = await fetchFn(`${provider.baseUrl}/models`, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-      },
-      signal: controller.signal,
+    return await runWithCancellableTimeout(timeoutMs, params.signal, async (signal) => {
+      // 1. 优先尝试 GET {baseUrl}/models
+      const modelsResp = await fetchFn(`${provider.baseUrl}/models`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+        },
+        signal,
+      });
+
+      if (modelsResp.ok) {
+        let jsonOk = false;
+        try {
+          const data = await modelsResp.json();
+          jsonOk = Boolean(data && typeof data === 'object');
+        } catch (readErr) {
+          if (signal.aborted) throw readErr;
+          jsonOk = false;
+        }
+        if (jsonOk) {
+          const latencyMs = Math.max(0, Math.round(nowFn() - startedAt));
+          return {
+            ok: true,
+            method: 'models',
+            latencyMs,
+            testedAtUtcMs: Date.now(),
+            errorCode: null,
+            message: `连通性验证通过（GET /models，耗时 ${latencyMs} ms）`,
+          };
+        }
+        // 200 但返回非 JSON（如反代 HTML 页），回退到 chat/completions 验证
+      } else {
+        let errText = '';
+        try {
+          errText = await modelsResp.text();
+        } catch (readErr) {
+          if (signal.aborted) throw readErr;
+        }
+        // 若为明确鉴权失败或额度耗尽，无需回退直接返回分类错误
+        if (!MODELS_UNSUPPORTED_STATUSES.has(modelsResp.status)) {
+          return makeFail('models', classifyHttpError(modelsResp.status, errText));
+        }
+        // 若 400 响应体明确为 quota 耗尽，也不必回退
+        const lowerErr = errText.toLowerCase();
+        if (lowerErr.includes('insufficient_quota') || lowerErr.includes('quota')) {
+          return makeFail('models', new AiClientError('QUOTA_EXCEEDED', `HTTP ${modelsResp.status}`));
+        }
+      }
+
+      // 2. 回退：最小化 POST {baseUrl}/chat/completions (max_tokens=1)
+      currentMethod = 'chat_fallback';
+      const chatResp = await fetchFn(`${provider.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: 1,
+          temperature: 0,
+          messages: [{ role: 'user', content: 'ping' }],
+        }),
+        signal,
+      });
+
+      if (!chatResp.ok) {
+        let errText = '';
+        try {
+          errText = await chatResp.text();
+        } catch (readErr) {
+          if (signal.aborted) throw readErr;
+        }
+        return makeFail('chat_fallback', classifyHttpError(chatResp.status, errText));
+      }
+
+      let chatJson;
+      try {
+        chatJson = await chatResp.json();
+      } catch (readErr) {
+        if (signal.aborted) throw readErr;
+        return makeFail('chat_fallback', new AiClientError('PARSE_ERROR', '响应体非 JSON'));
+      }
+
+      if (!chatJson || !Array.isArray(chatJson.choices)) {
+        return makeFail('chat_fallback', new AiClientError('PARSE_ERROR', '缺少 choices 字段'));
+      }
+
+      const latencyMs = Math.max(0, Math.round(nowFn() - startedAt));
+      return {
+        ok: true,
+        method: 'chat_fallback',
+        latencyMs,
+        testedAtUtcMs: Date.now(),
+        errorCode: null,
+        message: `连通性验证通过（chat/completions 轻量回退，耗时 ${latencyMs} ms）`,
+      };
     });
-
-    if (modelsResp.ok) {
-      let jsonOk = false;
-      try {
-        const data = await modelsResp.json();
-        jsonOk = Boolean(data && typeof data === 'object');
-      } catch {
-        jsonOk = false;
-      }
-      if (jsonOk) {
-        const latencyMs = Math.max(0, Math.round(nowFn() - startedAt));
-        return {
-          ok: true,
-          method: 'models',
-          latencyMs,
-          testedAtUtcMs: Date.now(),
-          errorCode: null,
-          message: `连通性验证通过（GET /models，耗时 ${latencyMs} ms）`,
-        };
-      }
-      // 200 但返回非 JSON（如反代 HTML 页），回退到 chat/completions 验证
-    } else {
-      let errText = '';
-      try {
-        errText = await modelsResp.text();
-      } catch {
-        // ignore
-      }
-      // 若为明确鉴权失败或额度耗尽，无需回退直接返回分类错误
-      if (!MODELS_UNSUPPORTED_STATUSES.has(modelsResp.status)) {
-        return makeFail('models', classifyHttpError(modelsResp.status, errText));
-      }
-      // 若 400 响应体明确为 quota 耗尽，也不必回退
-      const lowerErr = errText.toLowerCase();
-      if (lowerErr.includes('insufficient_quota') || lowerErr.includes('quota')) {
-        return makeFail('models', new AiClientError('QUOTA_EXCEEDED', `HTTP ${modelsResp.status}`));
-      }
-    }
-
-    // 2. 回退：最小化 POST {baseUrl}/chat/completions (max_tokens=1)
-    currentMethod = 'chat_fallback';
-    const chatResp = await fetchFn(`${provider.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        max_tokens: 1,
-        temperature: 0,
-        messages: [{ role: 'user', content: 'ping' }],
-      }),
-      signal: controller.signal,
-    });
-
-    if (!chatResp.ok) {
-      let errText = '';
-      try {
-        errText = await chatResp.text();
-      } catch {
-        // ignore
-      }
-      return makeFail('chat_fallback', classifyHttpError(chatResp.status, errText));
-    }
-
-    let chatJson;
-    try {
-      chatJson = await chatResp.json();
-    } catch {
-      return makeFail('chat_fallback', new AiClientError('PARSE_ERROR', '响应体非 JSON'));
-    }
-
-    if (!chatJson || !Array.isArray(chatJson.choices)) {
-      return makeFail('chat_fallback', new AiClientError('PARSE_ERROR', '缺少 choices 字段'));
-    }
-
-    const latencyMs = Math.max(0, Math.round(nowFn() - startedAt));
-    return {
-      ok: true,
-      method: 'chat_fallback',
-      latencyMs,
-      testedAtUtcMs: Date.now(),
-      errorCode: null,
-      message: `连通性验证通过（chat/completions 轻量回退，耗时 ${latencyMs} ms）`,
-    };
   } catch (err) {
     if (err instanceof AiClientError) {
       return makeFail(currentMethod, err);
     }
     if (err && typeof err === 'object' && /** @type {any} */ (err).name === 'AbortError') {
-      if (timedOut) {
-        return makeFail(currentMethod, new AiClientError('TIMEOUT', 'timeout'));
-      }
       throw err;
     }
     return makeFail(
       currentMethod,
       new AiClientError('CORS_OR_NETWORK', err instanceof Error ? err.message : String(err)),
     );
-  } finally {
-    clearTimeout(timer);
-    if (params.signal) {
-      params.signal.removeEventListener('abort', onExternalAbort);
-    }
   }
 }

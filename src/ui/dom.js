@@ -101,7 +101,10 @@ export function showToast(message, type = 'info', durationMs = 3200) {
 export function showModal(options) {
   const backdrop = el('div', { className: 'modal-backdrop', role: 'dialog', 'aria-modal': 'true' });
 
+  let closed = false;
   const close = () => {
+    if (closed) return;
+    closed = true;
     backdrop.remove();
   };
 
@@ -110,11 +113,14 @@ export function showModal(options) {
     {
       type: 'button',
       className: `btn ${options.danger ? 'btn-danger' : 'btn-primary'}`,
-      onClick: async () => {
-        if (options.onConfirm) {
-          await options.onConfirm();
-        }
+      onClick: () => {
+        if (closed) return;
         close();
+        if (options.onConfirm) {
+          Promise.resolve(options.onConfirm()).catch(() => {
+            // 调用方自行处理异步错误提示
+          });
+        }
       },
     },
     [options.confirmText || '确认'],

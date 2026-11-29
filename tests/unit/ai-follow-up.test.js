@@ -423,6 +423,77 @@ describe('R1 — Sample AI regeneration with automatic fallback on no-key / time
       expect(outcome.result.fallbackNotice).toBe(outcome.fallbackNotice);
     }
   });
+
+  it('enforces hard cancellable timeout even when fetch or resp.json() hangs and ignores AbortSignal (Bug 1)', async () => {
+    const { metrics, diagnosis } = buildSampleContext();
+
+    // 1. fetch hangs forever and ignores signal.abort()
+    const hungFetchOutcome = await generateSampleAiWithFallback({
+      providerId: 'deepseek',
+      apiKey: 'mock-key-123',
+      metrics,
+      diagnosis,
+      fallbackDiagnosis: SAMPLE_AI_DIAGNOSIS,
+      timeoutMs: 25,
+      fetchImpl: () => new Promise(() => {}),
+    });
+    expect(hungFetchOutcome.usedFallback).toBe(true);
+    expect(hungFetchOutcome.fallbackReasonCode).toBe('TIMEOUT');
+    expect(hungFetchOutcome.fallbackNotice).toContain(AI_ERROR_MESSAGES.TIMEOUT);
+
+    // 2. HTTP 200 headers arrive, but resp.json() body stream hangs forever
+    const hungBodyOutcome = await generateSampleAiWithFallback({
+      providerId: 'deepseek',
+      apiKey: 'mock-key-123',
+      metrics,
+      diagnosis,
+      fallbackDiagnosis: SAMPLE_AI_DIAGNOSIS,
+      timeoutMs: 25,
+      fetchImpl: async () =>
+        /** @type {any} */ ({
+          ok: true,
+          json: () => new Promise(() => {}),
+        }),
+    });
+    expect(hungBodyOutcome.usedFallback).toBe(true);
+    expect(hungBodyOutcome.fallbackReasonCode).toBe('TIMEOUT');
+    expect(hungBodyOutcome.fallbackNotice).toContain(AI_ERROR_MESSAGES.TIMEOUT);
+
+    // 3. User cancels while resp.json() is pending -> immediately rejects with AbortError (not PARSE_ERROR)
+    const userAbort = new AbortController();
+    setTimeout(() => userAbort.abort(), 10);
+    await expect(
+      generateSampleAiWithFallback({
+        providerId: 'deepseek',
+        apiKey: 'mock-key-123',
+        metrics,
+        diagnosis,
+        fallbackDiagnosis: SAMPLE_AI_DIAGNOSIS,
+        timeoutMs: 5000,
+        signal: userAbort.signal,
+        fetchImpl: async (_url, init) =>
+          /** @type {any} */ ({
+            ok: true,
+            json: () =>
+              new Promise((_resolve, reject) => {
+                init?.signal?.addEventListener('abort', () => {
+                  reject(new DOMException('aborted', 'AbortError'));
+                });
+              }),
+          }),
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    // 4. Connectivity test also enforces hard timeout when fetch ignores abort
+    const hungConn = await testProviderConnectivity({
+      providerId: 'deepseek',
+      apiKey: 'mock-key-123',
+      timeoutMs: 25,
+      fetchImpl: () => new Promise(() => {}),
+    });
+    expect(hungConn.ok).toBe(false);
+    expect(hungConn.errorCode).toBe('TIMEOUT');
+  });
 });
 
 describe('R4 — Connectivity test with mocked fetch (GET /models -> chat fallback) & persistence', () => {

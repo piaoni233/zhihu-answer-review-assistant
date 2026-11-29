@@ -13,9 +13,11 @@ import {
   clearProviderApiKey,
   loadProviderApiKey,
   loadSettings,
+  loadWorkspaceDraft,
   saveProviderApiKey,
   saveProviderConnectivityResult,
   saveSettings,
+  saveWorkspaceDraft,
   syncApiKeyPersistence,
 } from './storage/settings-store.js';
 import {
@@ -52,6 +54,8 @@ export async function bootstrapApp(root, deps = {}) {
   const adapter = await createStorageAdapter(deps.storageOptions);
   const reviewStore = createReviewStore(adapter);
 
+  const savedDraft = loadWorkspaceDraft();
+
   /**
    * @type {{
    *   activeView: ViewName,
@@ -69,9 +73,12 @@ export async function bootstrapApp(root, deps = {}) {
    */
   const state = {
     activeView: 'workspace',
-    rawText: '',
-    asOfUtcMs: localDateToWallUtcMs(new Date()),
-    isSample: false,
+    rawText: savedDraft ? savedDraft.rawText : '',
+    asOfUtcMs:
+      savedDraft && savedDraft.asOfUtcMs !== null
+        ? savedDraft.asOfUtcMs
+        : localDateToWallUtcMs(new Date()),
+    isSample: savedDraft ? savedDraft.isSample : false,
     settings: loadSettings(),
     currentReview: null,
     currentMetrics: null,
@@ -88,6 +95,17 @@ export async function bootstrapApp(root, deps = {}) {
     },
   };
 
+  /** @type {AbortController|null} */
+  let activeAiController = null;
+
+  function persistWorkspaceDraft() {
+    saveWorkspaceDraft({
+      rawText: state.rawText,
+      asOfUtcMs: state.asOfUtcMs,
+      isSample: state.isSample,
+    });
+  }
+
   async function refreshStorageCache() {
     state.reviews = await reviewStore.listReviews();
     state.trackedAnswers = await reviewStore.listTrackedAnswers();
@@ -96,6 +114,10 @@ export async function bootstrapApp(root, deps = {}) {
 
   /** @param {ViewName} view */
   function navigate(view) {
+    if (state.activeView === 'report' && view !== 'report' && activeAiController) {
+      activeAiController.abort();
+      activeAiController = null;
+    }
     state.activeView = view;
     if (typeof window !== 'undefined' && window.location) {
       const targetHash = `#/${view}`;
@@ -104,6 +126,9 @@ export async function bootstrapApp(root, deps = {}) {
       }
     }
     render();
+    if (typeof document !== 'undefined' && document.documentElement) {
+      document.documentElement.scrollTop = 0;
+    }
   }
 
   /**
@@ -142,10 +167,24 @@ export async function bootstrapApp(root, deps = {}) {
       asOfUtcMs: state.asOfUtcMs,
       settings: state.settings,
     });
-    const baseline = await reviewStore.getHistoryBaseline();
-    const deltas = state.isSample
-      ? []
-      : await reviewStore.findCrossPeriodDeltas(parsed.items, state.asOfUtcMs);
+
+    /** @type {import('./types.js').HistoryBaseline} */
+    let baseline = state.baseline;
+    try {
+      baseline = await reviewStore.getHistoryBaseline();
+    } catch {
+      // 读取历史基线异常时不阻断本次报告生成
+    }
+
+    /** @type {import('./types.js').AnswerDelta[]} */
+    let deltas = [];
+    if (!state.isSample) {
+      try {
+        deltas = await reviewStore.findCrossPeriodDeltas(parsed.items, state.asOfUtcMs);
+      } catch {
+        deltas = [];
+      }
+    }
 
     const diagnosis = diagnoseBatch(metrics, baseline, state.settings);
     const reviewId = generateReviewId();
@@ -176,9 +215,11 @@ export async function bootstrapApp(root, deps = {}) {
       aiDiagnosis: initialAi,
     };
 
+    let savedOk = true;
     try {
       await reviewStore.saveReview(record);
     } catch (err) {
+      savedOk = false;
       if (err instanceof Error && err.name === 'QuotaExceededError') {
         showToast(err.message, 'error', 5000);
       } else {
@@ -189,9 +230,15 @@ export async function bootstrapApp(root, deps = {}) {
     state.currentReview = record;
     state.currentMetrics = metrics;
     state.currentDiagnosis = diagnosis;
-    await refreshStorageCache();
+    try {
+      await refreshStorageCache();
+    } catch {
+      // 缓存刷新失败不阻断跳转报告页
+    }
     navigate('report');
-    showToast('复盘报告已生成并保存至本地历史', 'success');
+    if (savedOk) {
+      showToast('复盘报告已生成并保存至本地历史', 'success');
+    }
   }
 
   function render() {
@@ -214,9 +261,11 @@ export async function bootstrapApp(root, deps = {}) {
           onChangeText: (text, isSample) => {
             state.rawText = text;
             state.isSample = isSample;
+            persistWorkspaceDraft();
           },
           onChangeAsOf: (utcMs) => {
             state.asOfUtcMs = utcMs;
+            persistWorkspaceDraft();
           },
           onGenerate: async (parsed) => {
             await handleGenerateReport(parsed);
@@ -240,9 +289,13 @@ export async function bootstrapApp(root, deps = {}) {
           canRunLiveAi,
           onGoWorkspace: () => navigate('workspace'),
           onGoSettings: () => navigate('settings'),
+          onRegisterAiAbort: (controller) => {
+            activeAiController = controller;
+          },
           onTestConnectivity: async () => handleTestConnectivity(activeProvider.id),
           onRunLiveAi: async (signal, tempKey) => {
             if (!state.currentReview || !state.currentMetrics || !state.currentDiagnosis) return;
+            const targetReviewId = state.currentReview.id;
             const effectiveKey = tempKey || loadProviderApiKey(activeProvider.id);
             const aiResult = await requestLiveAiDiagnosis({
               provider: activeProvider,
@@ -253,14 +306,21 @@ export async function bootstrapApp(root, deps = {}) {
               fetchImpl: deps.fetchImpl,
               signal,
             });
-            state.currentReview.aiDiagnosis = aiResult;
-            state.currentReview.reportModel = {
-              ...state.currentReview.reportModel,
-              aiSection: aiResult,
-            };
-            await reviewStore.attachAiDiagnosis(state.currentReview.id, aiResult);
+            if (signal.aborted) {
+              throw new DOMException('已取消 AI 请求', 'AbortError');
+            }
+            await reviewStore.attachAiDiagnosis(targetReviewId, aiResult);
             await refreshStorageCache();
-            render();
+            if (state.currentReview?.id === targetReviewId) {
+              state.currentReview.aiDiagnosis = aiResult;
+              state.currentReview.reportModel = {
+                ...state.currentReview.reportModel,
+                aiSection: aiResult,
+              };
+            }
+            if (state.activeView === 'report' && !signal.aborted) {
+              render();
+            }
           },
           onRegenerateSampleAi: async (signal, tempKey) => {
             if (!state.currentReview || !state.currentMetrics || !state.currentDiagnosis) {
@@ -272,6 +332,7 @@ export async function bootstrapApp(root, deps = {}) {
                 fallbackNotice: '未检测到当前示例报告上下文，继续展示预先生成的示例 AI 诊断。',
               };
             }
+            const targetReviewId = state.currentReview.id;
             const effectiveKey = tempKey || loadProviderApiKey(activeProvider.id);
             const outcome = await generateSampleAiWithFallback({
               provider: activeProvider,
@@ -283,14 +344,21 @@ export async function bootstrapApp(root, deps = {}) {
               fetchImpl: deps.fetchImpl,
               signal,
             });
-            state.currentReview.aiDiagnosis = outcome.result;
-            state.currentReview.reportModel = {
-              ...state.currentReview.reportModel,
-              aiSection: outcome.result,
-            };
-            await reviewStore.attachAiDiagnosis(state.currentReview.id, outcome.result);
+            if (signal.aborted) {
+              throw new DOMException('已取消 AI 请求', 'AbortError');
+            }
+            await reviewStore.attachAiDiagnosis(targetReviewId, outcome.result);
             await refreshStorageCache();
-            render();
+            if (state.currentReview?.id === targetReviewId) {
+              state.currentReview.aiDiagnosis = outcome.result;
+              state.currentReview.reportModel = {
+                ...state.currentReview.reportModel,
+                aiSection: outcome.result,
+              };
+            }
+            if (state.activeView === 'report' && !signal.aborted) {
+              render();
+            }
             return outcome;
           },
         }),

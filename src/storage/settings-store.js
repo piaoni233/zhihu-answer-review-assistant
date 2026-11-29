@@ -3,13 +3,14 @@
 import { validateCustomProviderInput } from '../ai/providers.js';
 
 /**
- * 设置持久化（localStorage）与 BYOK API Key 存储（默认 sessionStorage，可选 localStorage）。
+ * 设置持久化（localStorage）、工作台输入草稿自动保存，以及 BYOK API Key 存储（默认 localStorage，可取消勾选退回 sessionStorage）。
  * - 支持自定义 OpenAI 兼容服务商元数据与按服务商持久化的连通性测试结果（均不含任何 API Key）。
  * - 支持按 providerId 分别存储 API Key，并保持与旧版单 Key 接口的向后兼容。
  * - 读取或写入异常（无痕/禁写/JSON 损坏）均优雅降级，永不崩溃。
  */
 
 export const SETTINGS_STORAGE_KEY = 'zhihu_review_settings_v1';
+export const WORKSPACE_DRAFT_STORAGE_KEY = 'zhihu_review_workspace_draft_v1';
 export const SESSION_API_KEY_STORAGE = 'zhihu_review_ai_key';
 export const PERSISTED_API_KEY_STORAGE = 'zhihu_review_ai_key_persisted';
 export const SESSION_PROVIDER_KEYS_STORAGE = 'zhihu_review_ai_provider_keys_v1';
@@ -22,7 +23,7 @@ export const DEFAULT_SETTINGS = {
   maskMentionHandles: true,
   aiProviderId: 'deepseek',
   aiModel: 'deepseek-chat',
-  rememberApiKey: false,
+  rememberApiKey: true,
   customProviders: [],
   connectivityResults: {},
 };
@@ -147,7 +148,10 @@ export function loadSettings(storage = getWebStorage('localStorage')) {
         typeof parsed.aiModel === 'string' && parsed.aiModel.trim()
           ? parsed.aiModel.trim()
           : DEFAULT_SETTINGS.aiModel,
-      rememberApiKey: Boolean(parsed.rememberApiKey),
+      rememberApiKey:
+        typeof parsed.rememberApiKey === 'boolean'
+          ? parsed.rememberApiKey
+          : DEFAULT_SETTINGS.rememberApiKey,
       customProviders: sanitizeCustomProviders(parsed.customProviders),
       connectivityResults: sanitizeConnectivityResults(parsed.connectivityResults),
     };
@@ -479,4 +483,69 @@ export function maskApiKey(key) {
   if (!trimmed) return '未配置';
   if (trimmed.length <= 8) return '****';
   return `${trimmed.slice(0, 3)}****${trimmed.slice(-4)}`;
+}
+
+/**
+ * 读取本地自动保存的工作台输入草稿（缺失或损坏时返回 null）。
+ * @param {Storage|null} [storage]
+ * @returns {{rawText: string, asOfUtcMs: number|null, isSample: boolean}|null}
+ */
+export function loadWorkspaceDraft(storage = getWebStorage('localStorage')) {
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(WORKSPACE_DRAFT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (typeof parsed.rawText !== 'string') return null;
+    const asOfUtcMs =
+      typeof parsed.asOfUtcMs === 'number' && Number.isFinite(parsed.asOfUtcMs)
+        ? parsed.asOfUtcMs
+        : null;
+    return {
+      rawText: parsed.rawText,
+      asOfUtcMs,
+      isSample: Boolean(parsed.isSample),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 自动保存工作台输入草稿到 localStorage（刷新后恢复）。
+ * @param {{rawText: string, asOfUtcMs: number|null, isSample: boolean}} draft
+ * @param {Storage|null} [storage]
+ */
+export function saveWorkspaceDraft(draft, storage = getWebStorage('localStorage')) {
+  if (!storage) return;
+  try {
+    storage.setItem(
+      WORKSPACE_DRAFT_STORAGE_KEY,
+      JSON.stringify({
+        rawText: typeof draft.rawText === 'string' ? draft.rawText : '',
+        asOfUtcMs:
+          typeof draft.asOfUtcMs === 'number' && Number.isFinite(draft.asOfUtcMs)
+            ? draft.asOfUtcMs
+            : null,
+        isSample: Boolean(draft.isSample),
+        updatedAtUtcMs: Date.now(),
+      }),
+    );
+  } catch {
+    // 禁写或配额满环境下静默降级
+  }
+}
+
+/**
+ * 清除本地保存的工作台输入草稿。
+ * @param {Storage|null} [storage]
+ */
+export function clearWorkspaceDraft(storage = getWebStorage('localStorage')) {
+  if (!storage) return;
+  try {
+    storage.removeItem(WORKSPACE_DRAFT_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
 }
