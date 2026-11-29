@@ -203,15 +203,42 @@ export async function createStorageAdapter(options = {}) {
     },
     async put(storeName, value) {
       const tx = db.transaction(storeName, 'readwrite');
+      const done = new Promise((resolve, reject) => {
+        tx.oncomplete = () => resolve(undefined);
+        tx.onerror = () => {
+          const err = tx.error;
+          if (err && err.name === 'QuotaExceededError') {
+            const quotaErr = new Error('本地浏览器存储空间已满，请导出 JSON 备份并清理早期记录。');
+            quotaErr.name = 'QuotaExceededError';
+            reject(quotaErr);
+            return;
+          }
+          reject(err || new Error('本地数据库写入失败'));
+        };
+        tx.onabort = () => reject(tx.error || new Error('本地数据库写入被中止'));
+      });
       await promisifyRequest(tx.objectStore(storeName).put(value));
+      await done;
     },
     async delete(storeName, key) {
       const tx = db.transaction(storeName, 'readwrite');
+      const done = new Promise((resolve, reject) => {
+        tx.oncomplete = () => resolve(undefined);
+        tx.onerror = () => reject(tx.error || new Error('本地数据库删除失败'));
+        tx.onabort = () => reject(tx.error || new Error('本地数据库删除被中止'));
+      });
       await promisifyRequest(tx.objectStore(storeName).delete(key));
+      await done;
     },
     async clear(storeName) {
       const tx = db.transaction(storeName, 'readwrite');
+      const done = new Promise((resolve, reject) => {
+        tx.oncomplete = () => resolve(undefined);
+        tx.onerror = () => reject(tx.error || new Error('本地数据库清空失败'));
+        tx.onabort = () => reject(tx.error || new Error('本地数据库清空被中止'));
+      });
       await promisifyRequest(tx.objectStore(storeName).clear());
+      await done;
     },
     close() {
       db.close();

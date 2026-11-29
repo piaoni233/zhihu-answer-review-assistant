@@ -319,7 +319,7 @@ export function renderSettingsView(props) {
     el('section', { className: 'card' }, [
       el('h2', { className: 'section-title' }, ['AI 深度诊断配置（BYOK 用户自备 Key）']),
       el('p', { className: 'muted-text small-note' }, [
-        '支持 8 家内置 OpenAI 兼容服务商及自定义 HTTPS 服务商。标注“待验证”的服务商浏览器直连支持尚未实测，请先通过“测试连通性”验证；Key 默认仅存于 sessionStorage（关闭标签页即销毁），请求直连目标服务商，绝不经过我方服务器。',
+        '支持 8 家内置 OpenAI 兼容服务商及自定义 HTTPS 服务商。标注“待验证”的服务商浏览器直连支持尚未实测，请先通过“测试连通性”验证；Key 默认记住到本地浏览器 localStorage（可取消下方勾选改为仅存当前会话 sessionStorage），请求直连目标服务商，绝不经过我方服务器。',
       ]),
       el('div', { className: 'settings-grid' }, [
         el('label', { className: 'form-field' }, [el('span', {}, ['大模型服务商']), providerSelect]),
@@ -492,7 +492,7 @@ export function renderSettingsView(props) {
       type: 'password',
       id: 'custom-provider-key',
       className: 'input-control',
-      placeholder: 'API Key（默认仅存 sessionStorage，可选）',
+      placeholder: 'API Key（默认记住到本地浏览器，可选）',
       autocomplete: 'off',
     })
   );

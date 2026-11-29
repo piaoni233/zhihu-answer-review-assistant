@@ -202,23 +202,47 @@ export function renderWorkspaceView(props) {
     generateBtn.disabled = !latestValidation.canGenerate;
   };
 
-  asOfInput.addEventListener('change', () => {
+  let isGenerating = false;
+
+  const syncFromInputs = () => {
+    const nextText = textarea.value;
+    if (nextText !== currentText) {
+      currentText = nextText;
+      if (currentIsSample && currentText.trim() !== ZHIHU_SAMPLE_TEXT.trim()) {
+        currentIsSample = false;
+      }
+      props.onChangeText(currentText, currentIsSample);
+    }
     const parsedMs = parseDateTimeLocalValue(asOfInput.value);
-    if (parsedMs !== null) {
+    if (parsedMs !== null && parsedMs !== currentAsOfUtcMs) {
+      currentAsOfUtcMs = parsedMs;
+      props.onChangeAsOf(parsedMs);
+    }
+  };
+
+  const handleAsOfUpdate = () => {
+    const parsedMs = parseDateTimeLocalValue(asOfInput.value);
+    if (parsedMs !== null && parsedMs !== currentAsOfUtcMs) {
       currentAsOfUtcMs = parsedMs;
       props.onChangeAsOf(parsedMs);
       updateValidationUi();
     }
-  });
+  };
 
-  textarea.addEventListener('input', () => {
+  asOfInput.addEventListener('change', handleAsOfUpdate);
+  asOfInput.addEventListener('input', handleAsOfUpdate);
+
+  const handleTextUpdate = () => {
     currentText = textarea.value;
     if (currentIsSample && currentText.trim() !== ZHIHU_SAMPLE_TEXT.trim()) {
       currentIsSample = false;
     }
     props.onChangeText(currentText, currentIsSample);
     updateValidationUi();
-  });
+  };
+
+  textarea.addEventListener('input', handleTextUpdate);
+  textarea.addEventListener('change', handleTextUpdate);
 
   const loadSampleBtn = el(
     'button',
@@ -258,7 +282,26 @@ export function renderWorkspaceView(props) {
     ['清空'],
   );
 
+  const runGenerate = async () => {
+    if (isGenerating) return;
+    isGenerating = true;
+    generateBtn.disabled = true;
+    generateBtn.textContent = '正在生成复盘报告…';
+    try {
+      await props.onGenerate(latestParse, latestValidation);
+    } catch (err) {
+      const msg = err instanceof Error && err.message ? err.message : '生成复盘报告时发生异常，请重试';
+      showToast(msg, 'error', 4500);
+    } finally {
+      isGenerating = false;
+      generateBtn.textContent = '一键生成复盘报告';
+      generateBtn.disabled = !latestValidation.canGenerate;
+    }
+  };
+
   generateBtn.addEventListener('click', async () => {
+    if (isGenerating) return;
+    syncFromInputs();
     updateValidationUi();
     if (!latestValidation.canGenerate) {
       showToast('请先修正上方阻断错误再生成报告', 'error');
@@ -279,12 +322,12 @@ export function renderWorkspaceView(props) {
         confirmText: '确认数据无误，继续生成',
         cancelText: '返回修改',
         onConfirm: async () => {
-          await props.onGenerate(latestParse, latestValidation);
+          await runGenerate();
         },
       });
       return;
     }
-    await props.onGenerate(latestParse, latestValidation);
+    await runGenerate();
   });
 
   // 折叠式逐篇添加助手（详细设计 §2.6）

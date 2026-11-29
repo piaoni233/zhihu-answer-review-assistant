@@ -245,7 +245,7 @@ describe('UI core flows (JSDOM integration)', () => {
     /** @type {HTMLButtonElement} */ (document.getElementById('add-custom-provider-btn')).click();
     expect(document.getElementById('custom-provider-error')?.textContent).toContain('https://');
 
-    // Add valid HTTPS custom provider with key (sessionStorage by default)
+    // Add valid HTTPS custom provider with key (remembered to localStorage by default, Bug 3)
     /** @type {HTMLInputElement} */ (document.getElementById('custom-provider-name')).value = '我的自建接口';
     /** @type {HTMLInputElement} */ (document.getElementById('custom-provider-url')).value = 'https://my-llm.example.com/v1';
     /** @type {HTMLInputElement} */ (document.getElementById('custom-provider-model')).value = 'my-custom-model';
@@ -253,7 +253,19 @@ describe('UI core flows (JSDOM integration)', () => {
     /** @type {HTMLButtonElement} */ (document.getElementById('add-custom-provider-btn')).click();
 
     expect(document.body.textContent).toContain('我的自建接口');
+    expect(window.localStorage.getItem('zhihu_review_ai_provider_keys_persisted_v1')).toContain(
+      'mock-custom-key-999',
+    );
+
+    // User can uncheck "记住 Key" to switch back to sessionStorage-only
+    const rememberBox = /** @type {HTMLInputElement} */ (document.getElementById('setting-remember-key'));
+    expect(rememberBox.checked).toBe(true);
+    rememberBox.checked = false;
+    /** @type {HTMLButtonElement} */ (document.getElementById('save-ai-settings-btn')).click();
     expect(window.localStorage.getItem('zhihu_review_ai_provider_keys_persisted_v1')).toBeNull();
+    expect(window.sessionStorage.getItem('zhihu_review_ai_provider_keys_v1')).toContain(
+      'mock-custom-key-999',
+    );
 
     // 4. Run R4 connectivity test in Settings -> persists success + latency
     /** @type {HTMLButtonElement} */ (document.getElementById('test-active-provider-btn')).click();
@@ -287,6 +299,154 @@ describe('UI core flows (JSDOM integration)', () => {
     });
     expect(document.getElementById('sample-ai-fallback-notice')?.textContent).toContain('额度已耗尽');
     expect(document.getElementById('ai-mode-badge')?.textContent).toContain('预先生成示例');
+    // Zero forbidden words anywhere in UI
+    for (const w of FORBIDDEN) {
+      expect((document.body.textContent || '').includes(w)).toBe(false);
+    }
+  });
+
+  it('covers Bug 2 repeated generation, Bug 4 draft restore on reload, Bug 5 manual report comparison, Item 6 AI empty guidance, and Item 7 immediate modal close', async () => {
+    const root = document.getElementById('app');
+    const fakeIdb = new IDBFactory();
+
+    /** @type {() => void} */
+    let resolveDelayedFetch = () => {};
+    const delayedFetch = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveDelayedFetch = () =>
+            resolve(
+              /** @type {any} */ ({
+                ok: true,
+                json: async () => ({
+                  choices: [
+                    {
+                      message: {
+                        content: JSON.stringify({
+                          overallInsight: '总阅读 54400，加权互动率 4.00%。',
+                          commentReinterpretation: ['信源补充建议。'],
+                          rewriteSuggestions: [],
+                        }),
+                      },
+                    },
+                  ],
+                }),
+              }),
+            );
+        }),
+    );
+
+    const app = await bootstrapApp(root, {
+      storageOptions: { indexedDBImpl: fakeIdb, dbName: 'ui_test_db_buglog' },
+      fetchImpl: delayedFetch,
+    });
+
+    // Save a key first (defaults to remembered in localStorage)
+    app.navigate('settings');
+    /** @type {HTMLInputElement} */ (document.getElementById('setting-ai-key')).value = 'mock-persist-key-123';
+    /** @type {HTMLButtonElement} */ (document.getElementById('save-ai-settings-btn')).click();
+    expect(window.localStorage.getItem('zhihu_review_ai_provider_keys_persisted_v1')).toContain(
+      'mock-persist-key-123',
+    );
+
+    // 1. Load sample & generate report #1
+    app.navigate('workspace');
+    /** @type {HTMLButtonElement} */ (document.getElementById('load-sample-btn')).click();
+    /** @type {HTMLButtonElement} */ (document.getElementById('generate-report-btn')).click();
+    await vi.waitFor(() => {
+      expect(document.getElementById('regenerate-sample-ai-btn')).not.toBeNull();
+    });
+
+    // Item 7: clicking confirm on AI consent modal must close modal IMMEDIATELY before async request settles
+    /** @type {HTMLButtonElement} */ (document.getElementById('regenerate-sample-ai-btn')).click();
+    expect(document.querySelector('.modal-backdrop')).not.toBeNull();
+    /** @type {HTMLButtonElement} */ (document.querySelector('.modal-footer .btn-primary')).click();
+    expect(document.querySelector('.modal-backdrop')).toBeNull();
+    expect(document.querySelector('.ai-loading-bar')).not.toBeNull();
+    await vi.waitFor(() => {
+      expect(delayedFetch).toHaveBeenCalledTimes(1);
+    });
+    resolveDelayedFetch();
+    await vi.waitFor(() => {
+      expect(document.getElementById('ai-mode-badge')?.textContent).toContain('实时 AI 诊断');
+    });
+
+    // 2. Bug 2: return to workspace & generate report #2 (direct) and #3 (after editing 16000 -> 16001)
+    app.navigate('workspace');
+    /** @type {HTMLButtonElement} */ (document.getElementById('generate-report-btn')).click();
+    await vi.waitFor(() => {
+      expect(document.querySelector('.nav-count')?.textContent).toBe('2');
+    });
+
+    app.navigate('workspace');
+    const ta = /** @type {HTMLTextAreaElement} */ (document.getElementById('paste-input'));
+    ta.value = ta.value.replace('阅读：16000', '阅读：16001');
+    ta.dispatchEvent(new Event('input'));
+    const asOf = /** @type {HTMLInputElement} */ (document.getElementById('as-of-input'));
+    asOf.value = '2026-11-26T18:00';
+    asOf.dispatchEvent(new Event('change'));
+    /** @type {HTMLButtonElement} */ (document.getElementById('generate-report-btn')).click();
+    await vi.waitFor(() => {
+      expect(document.querySelector('.nav-count')?.textContent).toBe('3');
+    });
+
+    // Item 6: edited report has no applicable pre-generated diagnosis -> guides user to generate rather than "未启用（可选）"
+    expect(document.getElementById('ai-mode-badge')?.textContent).toBe('待生成实时诊断');
+    expect(document.getElementById('ai-mode-badge')?.textContent).not.toContain('未启用');
+    expect(document.getElementById('ai-empty-guide')).not.toBeNull();
+    expect(document.getElementById('guide-run-live-ai-btn')).not.toBeNull();
+
+    // 3. Bug 5: History manual comparison between 2 reports
+    app.navigate('history');
+    const historyCards = Array.from(document.querySelectorAll('.history-item-card'));
+    expect(historyCards.length).toBe(3);
+
+    const card54401 = historyCards.find((c) => c.textContent?.includes('54401'));
+    const card54400 = historyCards.find((c) => c.textContent?.includes('54400'));
+    const cardThird = historyCards.find((c) => c !== card54401 && c !== card54400);
+    expect(card54401).toBeDefined();
+    expect(card54400).toBeDefined();
+    expect(cardThird).toBeDefined();
+
+    const cb54401 = /** @type {HTMLInputElement} */ (card54401?.querySelector('.history-compare-checkbox'));
+    const cb54400 = /** @type {HTMLInputElement} */ (card54400?.querySelector('.history-compare-checkbox'));
+    const cbThird = /** @type {HTMLInputElement} */ (cardThird?.querySelector('.history-compare-checkbox'));
+
+    cb54401.checked = true;
+    cb54401.dispatchEvent(new Event('change'));
+    cb54400.checked = true;
+    cb54400.dispatchEvent(new Event('change'));
+
+    // 3rd checkbox is disabled once 2 are selected
+    expect(cbThird.disabled).toBe(true);
+    const comparePanel = document.getElementById('history-compare-panel');
+    expect(comparePanel?.textContent).toContain('两份报告关键指标并排对比');
+    expect(comparePanel?.textContent).toContain('54400');
+    expect(comparePanel?.textContent).toContain('54401');
+    expect(comparePanel?.textContent).toContain('+1');
+    expect(comparePanel?.textContent).toContain('共同回答明细变化');
+
+    // Clear selection closes comparison panel
+    /** @type {HTMLButtonElement} */ (document.getElementById('clear-compare-btn')).click();
+    expect(document.getElementById('history-compare-panel')?.textContent).toBe('');
+    expect(cbThird.disabled).toBe(false);
+
+    // 4. Bug 4: Simulate full page reload -> workspace draft (text 16001 + date 2026-11-26) restores automatically
+    document.body.innerHTML = '<div id="app"></div>';
+    window.history.replaceState(null, '', '#/workspace');
+    await bootstrapApp(/** @type {HTMLElement} */ (document.getElementById('app')), {
+      storageOptions: { indexedDBImpl: fakeIdb, dbName: 'ui_test_db_buglog' },
+    });
+
+    const restoredTa = /** @type {HTMLTextAreaElement} */ (document.getElementById('paste-input'));
+    const restoredAsOf = /** @type {HTMLInputElement} */ (document.getElementById('as-of-input'));
+    const restoredGenBtn = /** @type {HTMLButtonElement} */ (document.getElementById('generate-report-btn'));
+    expect(restoredTa.value).toContain('阅读：16001');
+    expect(restoredTa.value).toContain('软考高项');
+    expect(restoredAsOf.value).toBe('2026-11-26T18:00');
+    expect(document.body.textContent).toContain('已识别 3 / 3 篇有效回答');
+    expect(restoredGenBtn.disabled).toBe(false);
+
     // Zero forbidden words anywhere in UI
     for (const w of FORBIDDEN) {
       expect((document.body.textContent || '').includes(w)).toBe(false);
