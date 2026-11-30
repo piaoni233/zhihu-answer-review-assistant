@@ -408,7 +408,16 @@ export function serializeReportToMarkdown(model) {
     }
     if (model.aiSection.verification.hasUnverified) {
       out.push(
-        `> ⚠️ 检测到 AI 输出包含 ${model.aiSection.verification.unverifiedCount} 处未在计算结果中核验到的数字（${model.aiSection.verification.unverifiedTokens.join('、')}），请以确定性总览表为准。`,
+        `> ⚠️ 检测到 AI 输出包含 ${model.aiSection.verification.unverifiedCount} 处未在计算结果中核验到的数字或占位符（${model.aiSection.verification.unverifiedTokens.join('、')}），请以确定性总览表为准。`,
+      );
+    }
+    if (
+      model.aiSection.verification.hasUnverifiedSources &&
+      model.aiSection.verification.unverifiedSources &&
+      model.aiSection.verification.unverifiedSources.length > 0
+    ) {
+      out.push(
+        `> ⚠️ 检测到 AI 输出包含 ${model.aiSection.verification.unverifiedSourceCount ?? model.aiSection.verification.unverifiedSources.length} 处未在输入中核验到的信源出处（${model.aiSection.verification.unverifiedSources.join('、')}），请核实或自行补充真实出处。`,
       );
     }
     out.push('');

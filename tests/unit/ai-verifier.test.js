@@ -7,10 +7,15 @@ import {
   SAMPLE_AS_OF_UTC_MS,
   SAMPLE_AI_DIAGNOSIS,
 } from '../../src/core/zhihu-sample.js';
-import { buildSanitizedAiPayload, buildConsentMessage } from '../../src/ai/prompt.js';
+import {
+  AI_SYSTEM_PROMPT,
+  buildSanitizedAiPayload,
+  buildConsentMessage,
+} from '../../src/ai/prompt.js';
 import { getProviderById } from '../../src/ai/providers.js';
 import {
   verifyAiOutputNumbers,
+  verifyAiOutputSources,
   splitTextWithUnverifiedMarks,
 } from '../../src/ai/verifier.js';
 import {
@@ -190,5 +195,113 @@ describe('ai/* (sanitized payload, verifier, client error mapping)', () => {
     expect(liveRes.mode).toBe('live_byok');
     expect(liveRes.verification.hasUnverified).toBe(false);
     expect(new AiClientError('AUTH_INVALID').message).toContain('API Key');
+  });
+
+  it('enforces anti-hallucination source & totals rules in AI_SYSTEM_PROMPT', () => {
+    expect(AI_SYSTEM_PROMPT).toContain('禁止自造任何出处');
+    expect(AI_SYSTEM_PROMPT).toContain('concreteEdit');
+    expect(AI_SYSTEM_PROMPT).toContain('约X%');
+    expect(AI_SYSTEM_PROMPT).toContain('overallInsight');
+    expect(AI_SYSTEM_PROMPT).toContain('totals');
+  });
+
+  it('flags fabricated sources and placeholder percentages while allowing genuine input sources', () => {
+    const parsed = parseInputBlocks(ZHIHU_SAMPLE_TEXT);
+    const metrics = computeBatchMetrics(parsed.items, {
+      asOfUtcMs: SAMPLE_AS_OF_UTC_MS,
+      settings: DEFAULT_SETTINGS,
+    });
+    const diag = diagnoseBatch(metrics, null, DEFAULT_SETTINGS);
+    const payload = buildSanitizedAiPayload(metrics, diag);
+
+    // Built-in sample AI must have 0 unverified sources and must cover totals
+    const sampleCheck = verifyAiOutputNumbers(SAMPLE_AI_DIAGNOSIS, payload);
+    expect(sampleCheck.hasUnverifiedSources).toBe(false);
+    expect(sampleCheck.unverifiedSources).toEqual([]);
+    expect(sampleCheck.missingTotals).toBe(false);
+
+    // Real-world hallucinated example (a) + placeholder "投入产出比约X%"
+    const hallucinatedA = {
+      overallInsight: '本批总阅读 54400，加权互动率 4.00%，高阅读篇缺少可核查出处。',
+      commentReinterpretation: ['读者追问通过率数据来源。'],
+      rewriteSuggestions: [
+        {
+          targetTitle: '2026 年普通人还有必要花精力考软考高项吗？',
+          diagnosis: '阅读 32000，互动率 2.00%，首屏论证偏单薄。',
+          concreteEdit:
+            '以下数据参考自[XX省人社厅2025-2026年度通过率公示]及内部统计，不同人群投入产出比约X%，建议先核对自身需求。',
+        },
+      ],
+    };
+    const checkA = verifyAiOutputNumbers(hallucinatedA, payload);
+    expect(checkA.hasUnverifiedSources).toBe(true);
+    expect(checkA.unverifiedSourceCount).toBe(1);
+    expect(checkA.unverifiedSources).toContain('[XX省人社厅2025-2026年度通过率公示]及内部统计');
+    expect(checkA.hasUnverified).toBe(true);
+    expect(checkA.unverifiedTokens).toContain('约X%');
+
+    const markedA = splitTextWithUnverifiedMarks(
+      hallucinatedA.rewriteSuggestions[0].concreteEdit,
+      checkA.unverifiedTokens,
+      checkA.unverifiedSources,
+    );
+    expect(markedA.some((seg) => seg.unverified && seg.kind === 'source')).toBe(true);
+    expect(markedA.some((seg) => seg.unverified && seg.kind === 'number' && seg.text === '约X%')).toBe(
+      true,
+    );
+
+    // Real-world hallucinated example (b) + missing totals in overallInsight
+    const hallucinatedB = {
+      overallInsight: '单篇最高互动率 7.00%，高阅读篇 32000 阅读但互动率仅 2.00%。',
+      commentReinterpretation: ['评论区质疑通过率口径。'],
+      rewriteSuggestions: [
+        {
+          targetTitle: '2026 年普通人还有必要花精力考软考高项吗？',
+          diagnosis: '基于本批复盘数据，收藏率 0.60% 偏低。',
+          concreteEdit: '以下分析基于2025-2026年各地人社局落户政策及行业招聘公示，按城市差异拆解。',
+        },
+      ],
+    };
+    const checkB = verifyAiOutputNumbers(hallucinatedB, payload);
+    expect(checkB.hasUnverifiedSources).toBe(true);
+    expect(checkB.unverifiedSourceCount).toBe(1);
+    expect(checkB.unverifiedSources).toContain('2025-2026年各地人社局落户政策及行业招聘公示');
+    // "基于本批复盘数据" is self-referential and must NOT be flagged
+    expect(checkB.unverifiedSources?.some((s) => s.includes('本批复盘数据'))).toBe(false);
+    // overallInsight omitted all totals (54400, 928, 1008, 240, 4.00%) -> non-blocking missingTotals=true
+    expect(checkB.missingTotals).toBe(true);
+    expect(checkB.hasUnverified).toBe(false);
+
+    // Genuine source present in input payload must NOT be flagged
+    const rawWithRealSource = `标题：2026 年普通人还有必要花精力考软考高项吗？
+发布时间：2026-11-22 20:00
+阅读：32000
+赞同：320
+收藏：192
+评论：128
+代表性评论：
+- 建议补充工信部2025年软考通过率公告作为依据`;
+    const parsedWithSource = parseInputBlocks(rawWithRealSource);
+    const metricsWithSource = computeBatchMetrics(parsedWithSource.items, {
+      asOfUtcMs: SAMPLE_AS_OF_UTC_MS,
+      settings: DEFAULT_SETTINGS,
+    });
+    const diagWithSource = diagnoseBatch(metricsWithSource, null, DEFAULT_SETTINGS);
+    const payloadWithSource = buildSanitizedAiPayload(metricsWithSource, diagWithSource);
+
+    const legitOutput = {
+      overallInsight: '本批总阅读 32000，加权互动率 2.00%。',
+      commentReinterpretation: ['读者建议补充既有官方公告。'],
+      rewriteSuggestions: [
+        {
+          targetTitle: '2026 年普通人还有必要花精力考软考高项吗？',
+          diagnosis: '基于本批数据，首屏需补齐既有信源。',
+          concreteEdit: '以下数据参考自工信部2025年软考通过率公告，其他城市差异请自行补充真实出处。',
+        },
+      ],
+    };
+    const legitSourceCheck = verifyAiOutputSources(legitOutput, payloadWithSource);
+    expect(legitSourceCheck.hasUnverifiedSources).toBe(false);
+    expect(legitSourceCheck.unverifiedSources).toEqual([]);
   });
 });

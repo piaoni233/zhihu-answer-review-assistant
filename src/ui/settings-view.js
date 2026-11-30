@@ -3,6 +3,7 @@
 import { el, showModal, showToast } from './dom.js';
 import {
   getAllProviders,
+  getEffectiveProviderModel,
   getProviderById,
   getProviderCorsStatusLabel,
   validateCustomProviderInput,
@@ -162,7 +163,7 @@ export function renderSettingsView(props) {
       type: 'text',
       id: 'setting-ai-model',
       className: 'input-control',
-      value: props.settings.aiModel || activeProvider.defaultModel,
+      value: getEffectiveProviderModel(activeProvider, props.settings),
       placeholder: `例如 ${activeProvider.defaultModel}`,
     })
   );
@@ -230,7 +231,8 @@ export function renderSettingsView(props) {
 
   providerSelect.addEventListener('change', () => {
     const p = getProviderById(providerSelect.value, customProviders);
-    modelInput.value = p.defaultModel;
+    modelInput.value = getEffectiveProviderModel(p, props.settings);
+    modelInput.placeholder = `例如 ${p.defaultModel}`;
     keyInput.value = '';
     refreshSelectedProviderInfo(p.id);
   });
@@ -247,11 +249,25 @@ export function renderSettingsView(props) {
         const provider = getProviderById(providerSelect.value, customProviders);
         const model = modelInput.value.trim() || provider.defaultModel;
         const remember = rememberCheckbox.checked;
-        props.onSaveSettings({
+        const nextProviderModels = { ...(props.settings.providerModels || {}) };
+        if (model !== provider.defaultModel || provider.isCustom) {
+          nextProviderModels[provider.id] = model;
+        } else {
+          delete nextProviderModels[provider.id];
+        }
+        /** @type {Partial<import('../types.js').Settings>} */
+        const patch = {
           aiProviderId: provider.id,
           aiModel: model,
           rememberApiKey: remember,
-        });
+          providerModels: nextProviderModels,
+        };
+        if (provider.isCustom) {
+          patch.customProviders = customProviders.map((cp) =>
+            cp.id === provider.id ? { ...cp, defaultModel: model } : cp,
+          );
+        }
+        props.onSaveSettings(patch);
         const newKey = keyInput.value.trim();
         if (newKey) {
           props.onSaveProviderApiKey(provider.id, newKey, remember);
@@ -373,6 +389,14 @@ export function renderSettingsView(props) {
       )
     );
 
+    const effectiveModel = getEffectiveProviderModel(p, props.settings);
+    const hasCustomSavedModel = effectiveModel !== p.defaultModel;
+    const modelSummaryText = isSelected
+      ? `当前模型 ${effectiveModel}`
+      : hasCustomSavedModel
+        ? `已保存模型 ${effectiveModel}`
+        : `默认 ${effectiveModel}`;
+
     const selectBtn = el(
       'button',
       {
@@ -382,7 +406,7 @@ export function renderSettingsView(props) {
         onClick: () => {
           props.onSaveSettings({
             aiProviderId: p.id,
-            aiModel: p.defaultModel,
+            aiModel: effectiveModel,
           });
           showToast(`已切换当前服务商为 ${p.name}`, 'info');
         },
@@ -426,7 +450,9 @@ export function renderSettingsView(props) {
           el('strong', {}, [p.name]),
           p.isCustom ? el('span', { className: 'mini-tag tag-blue' }, ['自定义']) : null,
         ]),
-        el('div', { className: 'muted-text small-note' }, [`${p.baseUrl} · 默认 ${p.defaultModel}`]),
+        el('div', { className: 'muted-text small-note', dataset: { providerModelCell: p.id } }, [
+          `${p.baseUrl} · ${modelSummaryText}`,
+        ]),
       ]),
       el('td', { className: 'nowrap' }, [
         el('span', { className: `badge ${corsStatusBadgeClass(p, conn)}` }, [statusLabel]),

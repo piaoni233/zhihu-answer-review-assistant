@@ -89,5 +89,9 @@ export const SAMPLE_AI_DIAGNOSIS = {
     hasUnverified: false,
     unverifiedCount: 0,
     unverifiedTokens: [],
+    hasUnverifiedSources: false,
+    unverifiedSourceCount: 0,
+    unverifiedSources: [],
+    missingTotals: false,
   },
 };

@@ -125,6 +125,25 @@ export function getProviderById(id, customProviders = []) {
 }
 
 /**
+ * 返回指定服务商当前实际生效的模型 ID（用户已保存模型优先于内置或初始默认模型）。
+ * @param {AiProviderConfig} provider
+ * @param {Partial<import('../types.js').Settings>|null|undefined} [settings]
+ * @returns {string}
+ */
+export function getEffectiveProviderModel(provider, settings = null) {
+  if (settings) {
+    if (settings.aiProviderId === provider.id && typeof settings.aiModel === 'string' && settings.aiModel.trim()) {
+      return settings.aiModel.trim();
+    }
+    const perProvider = settings.providerModels?.[provider.id];
+    if (typeof perProvider === 'string' && perProvider.trim()) {
+      return perProvider.trim();
+    }
+  }
+  return provider.defaultModel;
+}
+
+/**
  * 返回服务商当前的浏览器直连验证状态文案。
  * 未经连通性测试验证的新服务商/自定义服务商一律标注为“待验证”。
  * @param {AiProviderConfig} provider
