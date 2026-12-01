@@ -5,11 +5,11 @@ import { buildAiMessages, buildSanitizedAiPayload } from './prompt.js';
 import { verifyAiOutputNumbers } from './verifier.js';
 
 /**
- * OpenAI 兼容直连客户端、30 秒 AbortController 超时、6 类中文错误分类、
+ * OpenAI 兼容直连客户端、90 秒 AbortController 超时、6 类中文错误分类、
  * 示例报告实时生成与自动回退（R1）以及轻量连通性测试（R4）。
  */
 
-export const AI_TIMEOUT_MS = 30_000;
+export const AI_TIMEOUT_MS = 90_000;
 export const CONNECTIVITY_TIMEOUT_MS = 15_000;
 
 /**
@@ -21,7 +21,7 @@ export const AI_ERROR_MESSAGES = {
   AUTH_INVALID: 'API Key 无效或无权限访问该模型，请在设置中核对 Key 是否完整且未过期。',
   QUOTA_EXCEEDED: '当前 API 账号额度已耗尽或触发频率限制，请检查服务商账单或稍后再试。',
   MODEL_NOT_FOUND: '所选模型名称不受该服务商支持，请在设置中确认模型 ID（如 deepseek-chat）。',
-  TIMEOUT: '请求大模型接口超时（30 秒），建议检查网络后重试；此超时不影响基础复盘报告使用。',
+  TIMEOUT: '请求大模型接口超时（90 秒），建议检查网络后重试；此超时不影响基础复盘报告使用。',
   CORS_OR_NETWORK:
     '无法直连大模型接口：可能是当前网络不可达，或浏览器拦截了跨域请求（请先使用“测试连通性”检查，或选用已通过 CORS 预检的服务商）。',
   PARSE_ERROR: '模型返回格式不符合预期，无法结构化展示；可重试一次或切换更稳定的模型。',
