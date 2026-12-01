@@ -156,7 +156,7 @@ export function renderReportView(props) {
     props.onRegisterAiAbort?.(controller);
     aiStatusBox.replaceChildren(
       el('div', { className: 'ai-loading-bar' }, [
-        el('span', {}, [`正在尝试由 ${provider.name} 实时重新生成示例 AI 诊断（最长 30 秒，失败将自动回退预生成示例）…`]),
+        el('span', {}, [`正在尝试由 ${provider.name} 实时重新生成示例 AI 诊断（最长 90 秒，失败将自动回退预生成示例）…`]),
         el(
           'button',
           {
@@ -255,7 +255,7 @@ export function renderReportView(props) {
         props.onRegisterAiAbort?.(controller);
         aiStatusBox.replaceChildren(
           el('div', { className: 'ai-loading-bar' }, [
-            el('span', {}, [`正在由 ${provider.name} 分析评论与正文结构（最长 30 秒，超时将自动中止）…`]),
+            el('span', {}, [`正在由 ${provider.name} 分析评论与正文结构（最长 90 秒，超时将自动中止）…`]),
             el(
               'button',
               {
@@ -1005,7 +1005,7 @@ export function renderReportView(props) {
         el('div', { className: 'alert-title' }, ['当前数据暂无适用的预置 AI 诊断']),
         el('p', {}, [
           props.hasApiKey
-            ? '预置示例诊断仅匹配未修改的内置示例数据。当前报告为自定义或已修改数据，已检测到您配置了当前服务商的 API Key，可点击下方按钮基于当前数据生成实时 AI 深度诊断（最长 30 秒，超时自动中止，不影响上方确定性报告）。'
+            ? '预置示例诊断仅匹配未修改的内置示例数据。当前报告为自定义或已修改数据，已检测到您配置了当前服务商的 API Key，可点击下方按钮基于当前数据生成实时 AI 深度诊断（最长 90 秒，超时自动中止，不影响上方确定性报告）。'
             : '预置示例诊断仅匹配未修改的内置示例数据。当前报告为自定义或已修改数据，如需进一步解读评论语义并获取原回答改写建议，可点击下方按钮填入临时 Key 或前往“设置与备份”配置自有大模型 Key 后重新生成。',
         ]),
         el('div', { className: 'action-btn-group' }, [
